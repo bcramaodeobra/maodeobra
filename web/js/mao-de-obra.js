@@ -2,7 +2,7 @@
 import {
   sb, exigirPapel, sair, modalTrocarSenha, q, rpc, abrirModal, confirmar, aviso,
   moeda, inteiro, dataBR, isoLocal, inicioSemana, inicioMes, nomeMes,
-  selo, esc, $, $$, periodo, rotuloPeriodo, FREQUENCIAS, botaoInstalar,
+  selo, esc, $, $$, periodo, rotuloPeriodo, FREQUENCIAS, botaoInstalar, cartaoPush, ligarCartaoPush, aoReceberPush,
 } from "./comum.js";
 import { NOME_FABRICA } from "../config.js";
 
@@ -79,6 +79,12 @@ async function render() {
   if (abaAtual === "finalizados") abaFinalizados(d, per, freq);
   if (abaAtual === "pagamentos") abaPagamentos(d);
   if (abaAtual === "perfil") abaPerfil(d, per, freq);
+  // Notificações: aviso no topo enquanto estiverem desligadas; quadro completo no Perfil
+  const aba = abaAtual;
+  cartaoPush("Você recebe aviso de lote novo, entrega conferida, pagamento e nota.", { soQuandoDesligado: aba !== "perfil" }).then((push) => {
+    if (!push || aba !== abaAtual || $(".push-card", main)) return;
+    main.insertAdjacentHTML("afterbegin", push); ligarCartaoPush(main, perfil.id, "producao.html", render);
+  });
 }
 
 const titulo = (t, extra = "") => `<div class="mo2-titulo"><h2>${t}</h2>${extra}</div>`;
@@ -231,5 +237,6 @@ function abaPerfil(d, per, freq) {
   $("#btnSair").onclick = sair;
 }
 
+aoReceberPush(render);
 render();
 setInterval(() => { if (!document.querySelector(".modal-fundo")) render(); }, 120000);

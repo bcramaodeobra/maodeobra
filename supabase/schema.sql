@@ -1,5 +1,5 @@
 -- =====================================================================
---  Controle de Mão de Obra — Fábrica de Bordados  (versão 9)
+--  Controle de Mão de Obra — Fábrica de Bordados  (versão 10)
 --  Instalação nova: rode este arquivo inteiro no Supabase (SQL Editor > Run)
 --  Pode ser rodado de novo sem apagar dados (é assim que se atualiza).
 -- =====================================================================
@@ -1187,6 +1187,176 @@ begin
    where l.criado_por = auth.uid() and l.enviado_em > now() - interval '7 days'
    order by l.enviado_em desc limit 50;
 end $$;
+
+
+-- =====================================================================
+-- 12. VERSÃO 10 — notificações no celular para todos (dono, mãos de obra,
+--     motorista). Nunca mostram valores em R$.
+-- =====================================================================
+-- Manda uma notificação para uma lista de pessoas (quem fez a ação não recebe)
+create or replace function public.notificar(p_usuarios uuid[], p_titulo text, p_corpo text,
+  p_url text default null, p_tag text default null)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_dest uuid[]; v_cod text; v_url text;
+begin
+  select coalesce(array_agg(distinct u), '{}') into v_dest
+    from unnest(p_usuarios) u
+   where u is not null and u is distinct from auth.uid()
+     and exists (select 1 from push_inscricoes i where i.usuario_id = u);
+  if cardinality(v_dest) = 0 then return; end if;
+  select valor into v_cod from configuracoes where chave = 'codigo_push';
+  select valor into v_url from configuracoes where chave = 'url_funcoes';
+  begin
+    perform net.http_post(
+      url := v_url || '/enviar-push',
+      body := jsonb_build_object('usuarios', to_jsonb(v_dest), 'title', p_titulo, 'body', p_corpo, 'url', p_url, 'tag', p_tag),
+      headers := jsonb_build_object('Content-Type', 'application/json', 'x-codigo-push', v_cod));
+  exception when others then null; -- sem internet do banco: segue sem notificar
+  end;
+end $$;
+
+create or replace function public.ids_admins() returns uuid[] language sql stable security definer set search_path = public as $$
+  select coalesce(array_agg(id), '{}') from perfis where papel = 'dono' and ativo;
+$$;
+create or replace function public.ids_motoristas() returns uuid[] language sql stable security definer set search_path = public as $$
+  select coalesce(array_agg(id), '{}') from perfis where papel = 'motorista' and ativo and excluido_em is null;
+$$;
+create or replace function public.primeiro_nome(p_id uuid) returns text language sql stable security definer set search_path = public as $$
+  select split_part(coalesce((select nome from perfis where id = p_id), ''), ' ', 1);
+$$;
+create or replace function public.desc_lote(p_lote bigint) returns text language sql stable security definer set search_path = public as $$
+  select p.nome || ' · ' || s.nome || ' · ' || l.quantidade || ' peças'
+    from lotes l join produtos p on p.id = l.produto_id join servicos s on s.id = l.servico_id where l.id = p_lote;
+$$;
+
+-- Descrição com as peças que faltam entregar (o que o motorista vai buscar)
+create or replace function public.desc_lote_falta(p_lote bigint) returns text language sql stable security definer set search_path = public as $$
+  select p.nome || ' · ' || s.nome || ' · ' ||
+         (l.quantidade - coalesce((select sum(e.quantidade) from entregas e where e.lote_id = l.id), 0)) || ' peças'
+    from lotes l join produtos p on p.id = l.produto_id join servicos s on s.id = l.servico_id where l.id = p_lote;
+$$;
+
+-- Avisos ("Terminei"), cancelamento do aviso e "motorista buscou"
+create or replace function public.push_aviso()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare v_nome text; v_desc text;
+begin
+  if tg_op = 'DELETE' then
+    if old.visto_em is null then
+      v_nome := primeiro_nome(old.mao_de_obra_id); v_desc := desc_lote_falta(old.lote_id);
+      perform notificar(ids_admins(), 'Aviso cancelado: ' || v_nome, v_desc, 'dono.html', 'aviso-' || old.id);
+      perform notificar(ids_motoristas(), 'Aviso cancelado: ' || v_nome, 'Não precisa mais buscar: ' || v_desc, 'motorista.html', 'aviso-' || old.id);
+    end if;
+    return old;
+  end if;
+  v_nome := primeiro_nome(new.mao_de_obra_id); v_desc := desc_lote_falta(new.lote_id);
+  if tg_op = 'INSERT' then
+    perform notificar(ids_admins(), 'Lote pronto: ' || v_nome, v_desc || coalesce(' — "' || new.mensagem || '"', ''), 'dono.html', 'aviso-' || new.id);
+    perform notificar(ids_motoristas(), 'Buscar lote: ' || v_nome, v_desc || coalesce(' — "' || new.mensagem || '"', ''), 'motorista.html', 'aviso-' || new.id);
+  elsif new.buscado_em is not null and old.buscado_em is null then
+    perform notificar(ids_admins(), primeiro_nome(new.buscado_por) || ' buscou o lote de ' || v_nome, v_desc, 'dono.html', 'busca-' || new.id);
+    perform notificar(array[new.mao_de_obra_id], 'Seu lote foi buscado ✓', v_desc, 'producao.html', 'busca-' || new.id);
+  end if;
+  return new;
+end $$;
+drop trigger if exists trg_push_aviso on public.avisos;
+create trigger trg_push_aviso after insert or update or delete on public.avisos for each row execute function public.push_aviso();
+
+-- Lotes: novo, cancelado, finalizado
+create or replace function public.push_lote()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare v_desc text; v_nome text; v_quem text;
+begin
+  v_desc := desc_lote(new.id); v_nome := primeiro_nome(new.mao_de_obra_id);
+  if tg_op = 'INSERT' then
+    perform notificar(array[new.mao_de_obra_id], 'Novo lote para você', v_desc, 'producao.html', 'lote-' || new.id);
+    if exists (select 1 from perfis where id = auth.uid() and papel = 'motorista') then
+      v_quem := primeiro_nome(auth.uid());
+      perform notificar(ids_admins(), v_quem || ' enviou um lote para ' || v_nome, v_desc, 'dono.html', 'lote-' || new.id);
+    else
+      perform notificar(ids_motoristas(), 'Novo lote para levar: ' || v_nome, v_desc, 'motorista.html', 'lote-' || new.id);
+    end if;
+  elsif new.status is distinct from old.status then
+    if new.status = 'cancelado' then
+      perform notificar(array[new.mao_de_obra_id], 'Lote cancelado', v_desc, 'producao.html', 'lote-' || new.id);
+      perform notificar(ids_motoristas(), 'Lote cancelado: ' || v_nome, v_desc, 'motorista.html', 'lote-' || new.id);
+    elsif new.status = 'pronto' then
+      perform notificar(array[new.mao_de_obra_id], 'Lote conferido e finalizado ✓', v_desc, 'producao.html', 'lote-' || new.id);
+    elsif new.status = 'aberto' and old.status = 'pronto' then
+      perform notificar(array[new.mao_de_obra_id], 'Lote reaberto', v_desc, 'producao.html', 'lote-' || new.id);
+    end if;
+  end if;
+  return new;
+end $$;
+drop trigger if exists trg_push_lote on public.lotes;
+create trigger trg_push_lote after insert or update of status on public.lotes for each row execute function public.push_lote();
+
+-- Entregas parciais conferidas e entregas desfeitas
+create or replace function public.push_entrega()
+returns trigger language plpgsql security definer set search_path = public as $$
+declare v_mo uuid; v_l bigint;
+begin
+  v_l := coalesce(new.lote_id, old.lote_id);
+  select mao_de_obra_id into v_mo from lotes where id = v_l;
+  if tg_op = 'INSERT' and new.tipo = 'parcial' then
+    perform notificar(array[v_mo], 'Entrega conferida: ' || new.quantidade || ' peças',
+      (select p.nome || ' · ' || s.nome from lotes l join produtos p on p.id = l.produto_id join servicos s on s.id = l.servico_id where l.id = v_l),
+      'producao.html', 'entrega-' || new.id);
+  elsif tg_op = 'DELETE' then
+    perform notificar(array[v_mo], 'Entrega desfeita: ' || old.quantidade || ' peças', coalesce(desc_lote(v_l), ''), 'producao.html', 'entrega-' || old.id);
+  end if;
+  return coalesce(new, old);
+end $$;
+drop trigger if exists trg_push_entrega on public.entregas;
+create trigger trg_push_entrega after insert or delete on public.entregas for each row execute function public.push_entrega();
+
+-- Pagamentos e notas (sem valores: o valor aparece só dentro do app)
+create or replace function public.push_pagamento()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if tg_op = 'INSERT' then
+    perform notificar(array[new.mao_de_obra_id], 'Pagamento registrado ✓',
+      'Período de ' || to_char(new.inicio, 'DD/MM') || ' a ' || to_char(new.fim, 'DD/MM') || '. Abra o app para ver os detalhes.', 'producao.html', 'pag-' || new.id);
+  else
+    perform notificar(array[old.mao_de_obra_id], 'Pagamento desfeito',
+      'Período de ' || to_char(old.inicio, 'DD/MM') || ' a ' || to_char(old.fim, 'DD/MM') || '. Fale com o administrador se tiver dúvida.', 'producao.html', 'pag-' || old.id);
+  end if;
+  return coalesce(new, old);
+end $$;
+drop trigger if exists trg_push_pagamento on public.pagamentos;
+create trigger trg_push_pagamento after insert or delete on public.pagamentos for each row execute function public.push_pagamento();
+
+create or replace function public.push_nota()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  perform notificar(array[new.mao_de_obra_id], 'Nova nota de pagamento', 'Toque para ver o seu fechamento.', 'producao.html', 'nota-' || new.id);
+  return new;
+end $$;
+drop trigger if exists trg_push_nota on public.notas;
+create trigger trg_push_nota after insert on public.notas for each row execute function public.push_nota();
+
+-- Funcionário por hora: horas e lançamentos da folha
+create or replace function public.push_horas()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  perform notificar(array[new.mao_de_obra_id], 'Horas lançadas: ' || trim(to_char(new.horas, 'FM999990D99')) || ' h',
+    'Dia ' || to_char(new.data, 'DD/MM') || coalesce(' — ' || new.observacao, ''), 'producao.html', 'horas-' || new.id);
+  return new;
+end $$;
+drop trigger if exists trg_push_horas on public.horas;
+create trigger trg_push_horas after insert on public.horas for each row execute function public.push_horas();
+
+create or replace function public.push_folha_lanc()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  if new.perfil_id is null then return new; end if;
+  perform notificar(array[new.perfil_id], 'Novo lançamento: ' ||
+    case new.tipo when 'hora_extra' then 'hora extra' when 'bonus' then 'bonificação' when 'vale' then 'vale' else 'desconto' end,
+    'Dia ' || to_char(new.data, 'DD/MM') || coalesce(' — ' || new.descricao, ''), 'producao.html', 'lanc-' || new.id);
+  return new;
+end $$;
+drop trigger if exists trg_push_folha_lanc on public.folha_lancamentos;
+create trigger trg_push_folha_lanc after insert on public.folha_lancamentos for each row execute function public.push_folha_lanc();
 
 
 -- =====================================================================

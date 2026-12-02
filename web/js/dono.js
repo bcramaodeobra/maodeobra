@@ -2,7 +2,7 @@ import {
   sb, exigirPapel, sair, modalTrocarSenha, trocarSenha, adminUsuarios, rpc, q,
   moeda, inteiro, dataBR, dataHoraBR, inicioMes, fimMes, nomeMes,
   selo, esc, $, $$, aviso, abrirModal, confirmar,
-  isoLocal, periodo, periodoAnterior, periodoSeguinte, rotuloPeriodo, FREQUENCIAS,
+  isoLocal, periodo, periodoAnterior, periodoSeguinte, rotuloPeriodo, FREQUENCIAS, cartaoPush, ligarCartaoPush, aoReceberPush,
 } from "./comum.js";
 import { NOME_FABRICA } from "../config.js";
 
@@ -280,6 +280,10 @@ async function renderInicio() {
     ${!moduloAtivo("externa") && !moduloAtivo("funcionarios") ? `<div class="card vazio">Nenhum tipo de mão de obra está ativado. Ative em <strong>Administrativo → Tipos de mão de obra</strong>.</div>` : ""}
     ${!maos.length && !funcs.length ? `<p class="muted small" style="text-align:center">Comece por <strong>Produtos e serviços</strong> e depois <strong>Pessoas</strong>.</p>` : ""}`;
 
+  cartaoPush("", { soQuandoDesligado: true }).then((push) => {
+    if (!push || abaAtual !== "inicio" || $(".push-card", main)) return;
+    main.insertAdjacentHTML("afterbegin", push); ligarCartaoPush(main, perfil.id, "dono.html", renderInicio);
+  });
   $$("[data-ficha]", main).forEach((b) => (b.onclick = () => abrirFicha(b.dataset.ficha)));
   $$("[data-func]", main).forEach((b) => (b.onclick = () => fichaFuncionario(funcs.find((p) => p.chave === b.dataset.func))));
   $$("[data-novolote]", main).forEach((b) => (b.onclick = () => modalNovoLote()));
@@ -1362,10 +1366,15 @@ async function renderAdmin(pre = {}) {
       </div>
     </div>
 
+    <div id="cardPushAdmin" style="margin-top:1rem"></div>
     ${cardHistorico()}`;
 
   ligarTipos();
   ligarHistoricoCard();
+  cartaoPush("Neste aparelho você recebe: costureira terminou um lote, motorista buscou ou enviou lote.").then((h) => {
+    const el = $("#cardPushAdmin"); if (!el) return;
+    el.innerHTML = h; ligarCartaoPush(el, perfil.id, "dono.html", () => renderAdmin());
+  });
   ligarCalculadora();
   ligarPagamentos(maos, pre);
   ligarRelatorio();
@@ -2764,4 +2773,5 @@ function cardAcessos(maos) {
     </div>`;
 }
 
+aoReceberPush(() => { if (!document.querySelector(".modal-fundo")) render(); });
 render();

@@ -1,7 +1,6 @@
 // App do motorista: só recebe os avisos de "terminei" das costureiras (sem valores em R$)
-import { sb, exigirPapel, sair, modalTrocarSenha, rpc, confirmar, aviso, abrirModal, esc, $, $$, botaoInstalar, appInstalado } from "./comum.js";
+import { sb, exigirPapel, sair, modalTrocarSenha, rpc, confirmar, aviso, abrirModal, esc, $, $$, cartaoPush, ligarCartaoPush, aoReceberPush } from "./comum.js";
 
-const VAPID_PUBLICA = "BFqQOKpdbZIxdGhbHRHynfUuSiJb6MHks9msK3fLzaf9MBI8GcpOArsy7QXBQq-WKrOWmijRTaTzkAQAuhtI3tE";
 const perfil = await exigirPapel("motorista");
 $("#quem").textContent = `Olá, ${perfil.nome.split(" ")[0]}!`;
 const main = $("#conteudo");
@@ -15,52 +14,6 @@ const ha = (iso) => {
 };
 const zap = (n) => `https://wa.me/55${String(n).replace(/\D/g, "").replace(/^55(?=\d{10,11}$)/, "")}`;
 const mapa = (e) => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(e)}`;
-
-// ---------- Notificações ----------
-const suportaPush = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
-const ehIphone = /iphone|ipad|ipod/i.test(navigator.userAgent);
-const chaveBytes = (b64) => { const p = "=".repeat((4 - (b64.length % 4)) % 4); const s = atob((b64 + p).replace(/-/g, "+").replace(/_/g, "/")); return Uint8Array.from(s, (c) => c.charCodeAt(0)); };
-
-async function estadoPush() {
-  if (!suportaPush) return ehIphone && !appInstalado() ? "instalar" : "sem-suporte";
-  if (Notification.permission === "denied") return "bloqueado";
-  const reg = await navigator.serviceWorker.ready;
-  const sub = await reg.pushManager.getSubscription();
-  return sub && Notification.permission === "granted" ? "ativo" : "desligado";
-}
-async function ativarPush() {
-  const perm = await Notification.requestPermission();
-  if (perm !== "granted") throw new Error("Você não permitiu as notificações. Libere nas configurações do navegador.");
-  const reg = await navigator.serviceWorker.ready;
-  let sub = await reg.pushManager.getSubscription();
-  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: chaveBytes(VAPID_PUBLICA) });
-  const j = sub.toJSON();
-  await sb.from("push_inscricoes").delete().eq("endpoint", j.endpoint);
-  const { error } = await sb.from("push_inscricoes").insert({ usuario_id: perfil.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth });
-  if (error) throw error;
-}
-async function testarPush() {
-  const { data, error } = await sb.functions.invoke("enviar-push", { body: { teste: true } });
-  if (error || data?.erro) throw new Error(data?.erro || "Não foi possível testar agora.");
-  if (!data?.enviados) throw new Error("Este celular ainda não está inscrito. Toque em Ativar notificações.");
-}
-
-async function cartaoPush() {
-  const st = await estadoPush();
-  const txt = {
-    ativo: ["✓ Notificações ligadas", "Quando uma costureira avisar que terminou, o celular toca."],
-    desligado: ["Notificações desligadas", "Ligue para o celular avisar mesmo com o app fechado."],
-    bloqueado: ["Notificações bloqueadas", "Libere as notificações deste site nas configurações do navegador."],
-    instalar: ["Instale o app", "No iPhone: toque em Compartilhar → Adicionar à Tela de Início, abra pelo ícone e ligue as notificações."],
-    "sem-suporte": ["Sem notificações neste navegador", "Abra pelo Chrome (Android) ou instale o app na tela inicial (iPhone)."],
-  }[st];
-  return `<div class="card push-card ${st}">
-    <div><strong>${txt[0]}</strong><p class="small muted" style="margin:.2rem 0 0">${txt[1]}</p></div>
-    ${st === "desligado" ? `<button class="btn acento" id="pushLigar">Ativar notificações</button>` : ""}
-    ${st === "ativo" ? `<button class="btn sec peq" id="pushTestar">Testar</button>` : ""}
-    ${st === "instalar" ? `<div id="areaInstalar"></div>` : ""}
-  </div>`;
-}
 
 // ---------- Enviar lote (sem valores) ----------
 async function modalEnviarLote() {
@@ -147,7 +100,7 @@ async function render() {
         ? `<div class="mo-avisado">✓ Buscado ${a.buscado_por ? `por ${esc(a.buscado_por.split(" ")[0])} ` : ""}em ${hora(a.buscado_em)} <button class="link" data-desf="${a.aviso_id}">Desfazer</button></div>`
         : `<button class="btn mo-btn-terminei" data-buscar="${a.aviso_id}">✓ Já busquei este lote</button>`) : ""}
     </div>`;
-  main.innerHTML = `${await cartaoPush()}
+  main.innerHTML = `${await cartaoPush("Quando uma costureira avisar que terminou ou sair um lote novo, o celular toca.")}
     <button class="btn acento bloco mot-enviar" id="btnEnviarLote">＋ Enviar lote</button>
     <div class="mo2-titulo"><h2>Para buscar</h2><span class="selo parcial">${pend.length}</span></div>
     ${pend.length ? pend.map(cartao).join("") : `<div class="card vazio">Nenhum lote esperando. Quando uma costureira avisar que terminou, aparece aqui. 🙂</div>`}
@@ -161,16 +114,8 @@ async function render() {
       <button type="button" id="btnSenha"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Trocar minha senha</span></button>
       <button type="button" id="btnSair" class="sair"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg><span>Sair</span></button>
     </div>`;
-  if ($("#areaInstalar")) botaoInstalar($("#areaInstalar"));
+  ligarCartaoPush(main, perfil.id, "motorista.html", render);
   $("#btnEnviarLote").onclick = modalEnviarLote;
-  $("#pushLigar")?.addEventListener("click", async (e) => {
-    e.currentTarget.disabled = true;
-    try { await ativarPush(); aviso("Notificações ligadas!"); } catch (err) { aviso(err.message, true); }
-    render();
-  });
-  $("#pushTestar")?.addEventListener("click", async () => {
-    try { await testarPush(); aviso("Enviado! Deve tocar em alguns segundos."); } catch (err) { aviso(err.message, true); }
-  });
   $$("[data-buscar]", main).forEach((b) => (b.onclick = async () => {
     try { await rpc("marcar_buscado", { p_aviso: Number(b.dataset.buscar), p_buscado: true }); aviso("Marcado como buscado!"); render(); }
     catch (e) { aviso(e.message, true); }
@@ -185,7 +130,7 @@ async function render() {
 }
 
 $("#btnAtualizar").onclick = () => { render(); aviso("Atualizado."); };
-navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data?.tipo === "push") render(); });
+aoReceberPush(render);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) render(); });
 setInterval(() => { if (!document.hidden && !document.querySelector(".modal-fundo")) render(); }, 60000);
 render();

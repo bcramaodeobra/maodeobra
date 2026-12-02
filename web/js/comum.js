@@ -247,3 +247,80 @@ export function botaoInstalar(alvo) {
   ouvintesInstalar.add(desenhar);
   desenhar();
 }
+
+
+// ---------------------------------------------------------------
+// Notificações no celular (dono, mãos de obra e motorista)
+// ---------------------------------------------------------------
+export const VAPID_PUBLICA = "BFqQOKpdbZIxdGhbHRHynfUuSiJb6MHks9msK3fLzaf9MBI8GcpOArsy7QXBQq-WKrOWmijRTaTzkAQAuhtI3tE";
+const suportaPush = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const ehIphonePush = /iphone|ipad|ipod/i.test(navigator.userAgent);
+const chaveBytes = (b64) => { const p = "=".repeat((4 - (b64.length % 4)) % 4); const s = atob((b64 + p).replace(/-/g, "+").replace(/_/g, "/")); return Uint8Array.from(s, (c) => c.charCodeAt(0)); };
+
+// Pega o service worker (registra se precisar) sem travar a tela
+async function registroPush() {
+  let reg = await navigator.serviceWorker.getRegistration().catch(() => null);
+  if (!reg) reg = await navigator.serviceWorker.register("sw.js").catch(() => null);
+  if (!reg) return null;
+  const pronto = await Promise.race([navigator.serviceWorker.ready, new Promise((r) => setTimeout(() => r(null), 4000))]);
+  return pronto || reg;
+}
+export async function estadoPush() {
+  if (!suportaPush()) return ehIphonePush && !appInstalado() ? "instalar" : "sem-suporte";
+  if (Notification.permission === "denied") return "bloqueado";
+  const reg = await registroPush();
+  if (!reg) return "sem-suporte";
+  const sub = await reg.pushManager.getSubscription().catch(() => null);
+  return sub && Notification.permission === "granted" ? "ativo" : "desligado";
+}
+export async function ativarPush(usuarioId) {
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") throw new Error("Você não permitiu as notificações. Libere nas configurações do navegador.");
+  const reg = await registroPush();
+  if (!reg) throw new Error("Não foi possível ligar as notificações neste navegador.");
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: chaveBytes(VAPID_PUBLICA) });
+  const j = sub.toJSON();
+  await sb.from("push_inscricoes").delete().eq("endpoint", j.endpoint);
+  const { error } = await sb.from("push_inscricoes").insert({ usuario_id: usuarioId, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth });
+  if (error) throw error;
+}
+export async function testarPush(url) {
+  const { data, error } = await sb.functions.invoke("enviar-push", { body: { teste: true, url } });
+  if (error || data?.erro) throw new Error(data?.erro || "Não foi possível testar agora.");
+  if (!data?.enviados) throw new Error("Este aparelho ainda não está inscrito. Toque em Ativar notificações.");
+}
+const TEXTOS_PUSH = {
+  desligado: ["Notificações desligadas", "Ligue para o celular avisar mesmo com o app fechado."],
+  bloqueado: ["Notificações bloqueadas", "Libere as notificações deste site nas configurações do navegador."],
+  instalar: ["Instale o app para receber avisos", "No iPhone: toque em Compartilhar → Adicionar à Tela de Início, abra pelo ícone e ligue as notificações."],
+  "sem-suporte": ["Sem notificações neste navegador", "Abra pelo Chrome (Android/computador) ou instale o app na tela inicial (iPhone)."],
+};
+// Quadro com o estado e os botões. descAtivo = o que a pessoa recebe quando está ligado.
+export async function cartaoPush(descAtivo, { soQuandoDesligado = false } = {}) {
+  const st = await estadoPush();
+  if (soQuandoDesligado && st !== "desligado" && st !== "instalar") return "";
+  const txt = st === "ativo" ? ["✓ Notificações ligadas", descAtivo] : TEXTOS_PUSH[st];
+  return `<div class="card push-card ${st}">
+    <div><strong>${txt[0]}</strong><p class="small muted" style="margin:.2rem 0 0">${txt[1]}</p></div>
+    ${st === "desligado" ? `<button class="btn acento" type="button" data-push-ligar>Ativar notificações</button>` : ""}
+    ${st === "ativo" ? `<button class="btn sec peq" type="button" data-push-testar>Testar</button>` : ""}
+    ${st === "instalar" ? `<div data-push-instalar></div>` : ""}
+  </div>`;
+}
+export function ligarCartaoPush(raiz, usuarioId, url, depois) {
+  const r = raiz || document;
+  r.querySelectorAll("[data-push-instalar]").forEach((el) => botaoInstalar(el));
+  r.querySelectorAll("[data-push-ligar]").forEach((b) => (b.onclick = async () => {
+    b.disabled = true;
+    try { await ativarPush(usuarioId); aviso("Notificações ligadas!"); } catch (err) { aviso(err.message, true); }
+    depois?.();
+  }));
+  r.querySelectorAll("[data-push-testar]").forEach((b) => (b.onclick = async () => {
+    try { await testarPush(url); aviso("Enviado! Deve chegar em alguns segundos."); } catch (err) { aviso(err.message, true); }
+  }));
+}
+// Quando chega uma notificação com o app aberto, atualiza a tela
+export function aoReceberPush(fn) {
+  navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data?.tipo === "push") fn(); });
+}
